@@ -1,0 +1,18 @@
+# Các thông số điều khiển và nhận dạng cho hệ thống khóa bám khuôn mặt
+tracking:
+  deadzone_x: 0.05                 # Vùng chết trục X (tỷ lệ so với khung hình)
+  deadzone_y: 0.05                 # Vùng chết trục Y
+  p_gain_x: 800.0                  # Hệ số tỉ lệ P điều khiển servo trục X (pan)
+  p_gain_y: 800.0                  # Hệ số tỉ lệ P điều khiển servo trục Y (tilt)
+  p_gain_z: 4500.0                 # Hệ số tỉ lệ P điều khiển tiến/lùi (thrust)
+  target_area: 0.045               # Diện tích mục tiêu mong muốn (tỷ lệ diện tích face / diện tích frame, ví dụ 6%)
+  ema_alpha_min: 0.15              # Hệ số lọc mịn EMA nhỏ nhất (khi đứng yên)
+  ema_alpha_max: 0.70              # Hệ số lọc mịn EMA lớn nhất (khi di chuyển nhanh)
+
+recognition:
+  sface_threshold: 0.363           # Ngưỡng Cosine Similarity tối thiểu để xác định cùng danh tính
+  conf_threshold: 0.5              # Ngưỡng độ tin cậy phát hiện khuôn mặt của YOLO
+  recognition_interval_frames: 3   # Số frame mỗi lần quét nhận diện khuôn mặt
+
+network:
+  udp_port: 8888                   # Cổng UDP truyền lệnh sang ESP32

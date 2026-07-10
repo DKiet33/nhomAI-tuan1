@@ -1,0 +1,194 @@
+MÔ TẢ CHỨC NĂNG
+
+Nhóm em làm 2 khối gồm PC CLIENT trên lap Nhóm em dung chạy AI, thuật toán, gửi lệnh và ESP32-S3 nhận lệnh, gửi tín hiệu RC PWM 
+
+***** Khối PC CLIENT:
++ Có 3 luồng chạy song song là đọc stream video bằng HTTP, suy luận phát hiện khuôn mặt bằng YOLOv11n-face, và luồng UI để hiển thị lên màn hình. Ban đầu Nhóm em làm chỉ 1 luồng cho cả 3 tác vụ nhưng do UI hay bị đơ nên Nhóm em chuyển sang 2 luồng HTTP và YOLO + UI. Tuy nhiên UI vẫn đơ nên Nhóm em tách YOLO và UI ra làm 2 luồng luôn, tổng là 3 luồng
++ Luồng HTTP Reader mở kết nối HTTP tới địa chỉ stream camera của ESP32 http://(ip của esp32)/stream và nhận luồng ảnh JPEG. ESP32 truyền data JPEG thô liên tiếp về lap Nhóm em, sau đó lap Nhóm em chạy thuật toán quét luồng data đó tìm 2 byte bắt đầu và 2 byte kết thúc của một ảnh JPEG (tất cả ảnh JPEG đều có chung 2 byte bắt đầu và 2 byte kết thúc), lấy data ở giữa chúng rồi truyền tiếp cho OpenCV giải mã bằng Frame ra ma trận ảnh 640 x 480 gồm 640 cột dọc và 480 hàng ngang, mỗi ô trong mảng đó chứa thông tin màu sắc của 1 pixel (trong đó có giải nén ảnh -> kiểm tra ảnh có hỏng hay không (hỏng thì bỏ, xét ảnh tiếp theo)). Nhóm em có dùng mutex chặn việc luồng này đang ghi đè ảnh chưa xong thì 2 luồng khác vào lấy ảnh đó -> ảnh lỗi. Sau khi ghi đè ảnh xong thì mở mutex cho 2 luồng khác xài ảnh đó rồi luồng HTTP bắt đầu giải mã ảnh mới
++ Luồng suy luận Nhóm em cho chạy riêng và chạy ngầm để UI không bị gánh thêm tác vụ làm đơ. Nhóm em dùng model YOLOv11n-face. Luồng này lấy ảnh được mutex ở luồng HTTP vừa thả ra để phân tích và suy luận. Output là một danh sách các vật thể, danh sách này được một vòng lặp kiểm tra và loại bỏ nhiễu, so sánh vật thể với confidence xem có phải là khuôn mặt không và nó có phải thuộc nhóm khuôn mặt của YOLO không. Nếu thoả mãn 2 điều kiện đó thì vẽ bounding box gồm toạ độ góc x1, y1 trên cùng bên trái và x2, y2 dưới cùng bên phải khuôn mặt. Các toạ độ này sau đó được sử dụng cho tính toạ độ tâm và diện tích, Nhóm em sẽ giải thích sau. Kết quả suy luận và là output của luồng suy luận là danh sách toạ độ khuôn mặt. Nó cũng được khoá mutex như luồng HTTP
++ Luồng UI thu thập dữ liệu mới nhất từ 2 luồng trên, thực hiện thuật toán bám đuổi (Nhóm em sẽ giải thích sau), vẽ HUD trên màn hình stream, xuất hình ảnh, phản hồi input của user.  Các tác vụ trên được thực thi tuần tự khoảng 30-60 lần/s. Giao diện được vẽ bằng PyQt6, HUD được vẽ bằng OpenCV. Sau khi thu thập dữ liệu và thực hiện thuật toán, UI thu nhận phản hồi vd trạng thái bám/khoá, lệnh đang phát,... và hiển thị chúng trên giao diện app. Sau đó UI vẽ HUD như là deadzone, bounding box bằng cách vẽ chúng trực tiếp trên ảnh của OpenCV, lúc này ảnh vẫn đang ở không gian màu BGR -> khi vẽ xong, chuyển về RGB và xuất lên màn hình stream. Quá trình diễn ra rất nhanh, thật ra màn hình stream đó là chuỗi ảnh JPEG liên tục hiển thị ở tốc độ khung hình cao (ESP32 truyền JPEG liên tiếp, Nhóm em đã đề cập ở trên).
+
+---
+
++ Khối trạng thái bám đuổi bao gồm 3 trạng thái IDLE, TRACKING, LOST
++ Khi IDLE thì hệ thống không bám đuổi và xoá các toạ độ thô và mịn (giải thích ở dưới) của mục tiêu cũ khỏi bộ nhớ để chuẩn bị cho việc lock mục tiêu mới. Ngoài ra nếu đang bật chế độ truyền dữ liệu UDP thì sẽ gửi lệnh cắt điện cho phần cứng mô phỏng. Nhóm em đang xem em xét loại bỏ chức năng gửi lệnh này vì áp dụng cho drone rất nguy hiểm. Nếu có đang bật chế độ auto lock gần tâm nhất thì YOLO sẽ quét các khuôn mặt và trả về danh sách, rồi áp dụng công thức tính khoảng cách gần tâm nhất cho mỗi khuôn mặt: (Tọa độ X của tâm mặt - Tọa độ X tâm màn hình)^2 + (Tọa độ Y của tâm mặt - Tọa độ Y tâm màn hình)^2. Mặt nào cho ra kết quả nhỏ nhất tức gần tâm nhất thì sẽ được lock vào, đồng thời chuyển trạng thái sang TRACKING
+
+Khi mục tiêu được lock bằng auto lock hoặc click chuột thì sẽ chạy YOLO trước, sau đó tạo ảnh cache của khuôn mặt lúc vừa auto lock/click chuột, sau đó dùng thuật toán xác định danh tính để trích vector đặc trưng phục vụ việc so sánh với vector đặc trưng của mặt hiện tại để quyết định bám đuổi. Thuật toán này sử dụng model YuNet và SFace. Thuật toán nhập input là nguyên cả ma trận ảnh 640 x 480. Hệ thống sau đó báo cho YuNet và yêu cầu YuNet quét qua ảnh -> trả về kết quả là danh sách các khuôn mặt, mỗi khuôn mặt gồm 5 điểm mốc sinh trắc học là mắt trái, mắt phải, chóp mũi, 2 khoé miệng. Sau đó thuật toán so sánh khoảng cách giữa tâm của box mà YOLO đang nhắm tới với tâm của từng khuôn mặt do YuNet tìm ra. Khuôn mặt YuNet có khoảng cách tâm gần nhất được chọn làm khuôn mặt trùng khớp. Hệ thống sau đó gửi 5 điểm mốc của khuôn mặt đó cho SFace. SFace dựa vào các điểm mốc đó để nắn chỉnh khuôn mặt lại và crop ảnh về 112 x 112 pixel, sau đó giải mã bức ảnh thành danh sách 512 số, gọi là vector đặc trưng. Sau này TRACKING sẽ dùng vector đặc trưng này để so sánh với vector đặc trưng của khuôn mặt hiện tại để phục vụ quyết định bám đuổi. Nếu YuNet/SFace không chạy được thì không lấy ảnh cache mà trực tiếp dùng YOLO, thực hiện thuật toán nối điểm ở phần TRACKING.
+
++ TRACKING kích hoạt khi từ IDLE chuyển sang qua auto lock hoặc lock thủ công bằng click chuột. Auto lock tạm thời bị tắt khi ở trạng thái TRACKING. TRACKING sử dụng 2 thuật toán là nối điểm và xác định danh tính định kỳ. Nối điểm hoạt động bằng cách trích xuất tâm của mục tiêu cũ (là frame cũ ngay trước đó) sử dụng 4 góc x1 y1 x2 y2 nhóm em đã nói ở trên tìm trung bình cộng để suy ra tâm điểm trục ngang và trục dọc của mục tiêu. YOLO quét các khuôn mặt, trả về danh sách và xuất ra toạ độ của từng khuôn mặt. Sau đó thuật toán so sánh khoảng cách euclid bình phương từ tâm của các khuôn mặt mới tới tâm của khuôn mặt cũ (Nhóm em dùng KCBP vì bước này chỉ so sánh khoảng cách và ngoài ra cũng bỏ qua bước phải căn bậc 2 vì công thức gốc của khoảng cách euclid là căn bậc 2(((x mới - x cũ) + (y mới - y cũ))^2):
+
+Khoảng cách bình phương = (khoảng cách x ^ 2) + (khoảng cách y ^ 2) = (toạ độ tâm x mới - toạ độ tâm x cũ) ^ 2 + (toạ độ tâm y mới - toạ độ tâm y cũ) ^ 2 = ( (x1 mới + x2 mới) /2 - (x1 cũ + x2 cũ) / 2 ) ^ 2 + ( (y1 mới + y2 mới) / 2 - (y1 cũ + y2 cũ) / 2 ) ^ 2, 
+
+mặt nào cho kết quả nhỏ nhất (gần nhất) thì gán cho nó là khuôn mặt trùng khớp nhất, đây là khuôn mặt mà thuật toán tin tưởng nhất là mục tiêu cũ đang di chuyển. Sau đó tính khoảng cách từ tâm của khuôn mặt trùng khớp nhất đến tâm của khuôn mặt cũ bằng cách lấy căn bậc 2 của khoảng cách bình phương từ tâm của khuôn mặt trùng khớp nhất đến tâm của khuôn mặt cũ -> suy ra khoảng cách di chuyển. Nếu khoảng cách di chuyển đó nhỏ hơn 120 pixel thì thuật toán chấp nhận đây là mục tiêu cũ đang di chuyển, sau đó hệ thống ghi đè toạ độ mới của bounding box lên khuôn mặt trùng khớp nhất và bung toạ độ ra thành 4 biến thô rx1, rx2, ry1, ry2. Nhóm em sử dụng 120 pixel do nó phù hợp với cấu hình hiện tại của Nhóm em là 640x480, camera ESP32 truyền trung bình khoảng 20 - 25 FPS và nó cũng là khoảng cách để thuật toán chấp nhận đây là chuyển động hợp lý của cùng 1 người. Nếu khoảng cách lớn hơn 120 có nghĩa là quá giới hạn vật lý khi di chuyển của cùng 1 người, khi đó thuật toán đưa hệ thống qua trạng thái LOST
+
+Xác định danh tính định kỳ bổ trợ cho nối điểm vì nối điểm có khả năng bị lừa và nối sai khi có nhiều người gần nhau. Thuật toán y chang xác định danh tính nhưng có lặp lại và kiểm tra độ tương đồng. Sau khi chạy YuNet + SFace để có vector đặc trưng của mặt hiện tại, SFace tính toán độ tương đồng cosin để đo góc giữa 2 chiều vector đặc trưng (cache và khuôn mặt đang bám), kết quả trả về từ 0.0 (2 chiều vuông góc nhau, tức là không liên quan gì đến nhau) đến 1.0 (2 chiều trùng nhau, tức là giống hệt nhau). Kết quả này được sử dụng để so sánh độ giống nhau, nếu vượt qua một ngưỡng nào đó thì xác định đó là cùng 1 người, nếu không thì đánh dấu là mất dấu và chuyển sang trạng thái LOST. Do việc chạy và tính toán hai model gây nhiều gánh nặng nếu chạy liên tục trên luồng UI nên Nhóm em chỉ cho phép chúng thực thi mỗi 3 frame (có thể config được, nếu để nhiều frame hơn thì số lần quét trong 1 giây ít hơn ví dụ với 10 frame và FPS là 20 thì trong 1 giây chỉ quét 2 lần. Nếu tự nhiên độ tương đồng đột ngột giảm dưới mức và qua frame thực hiện quét ra trạng thái mất dấu thì phải chờ 10 frame sau mới lock lại được nếu độ tương đồng kịp về lại trên mức trước frame quét tiếp theo)
+
+--
+
+YuNet khi không chạy được/không suy luận có thể gây crash app. Nhóm em có cơ chế fallback là bỏ qua nắn chỉnh và ép ảnh đã cắt về 112 x 112 bằng OpenCV và ném thẳng vào SFace để đoán. Nhóm em cũng có cơ chế chặn tràn viền gây crash khi chụp ảnh mà một phần khuôn mặt nằm ở ngoài camera bằng cách chặn toạ độ âm (ở mép dưới / trái) và reset về 0, chặn toạ độ quá màn hình (ở trên / phải) và reset về 640. Nếu ảnh chỉ có nửa khuôn mặt thì YuNet/SFace không chạy được, nhưng vẫn còn thuật toán nối điểm để bám đuổi đưa camera (nhờ YOLO) về khuôn mặt hoàn chỉnh để YuNet/SFace có thể chạy được. Trong trường hợp YuNet/SFace không chạy được vì lý do nào khác thì hệ thống mặc định dùng thuật toán nối điểm
+
+--
+
++ Khi LOST thì hệ thống liên tục truyền lệnh UDP TRACKING OFF xuống ESP32 (Nhóm em cũng đang xem em xét loại bỏ lệnh này để thay thế bằng lệnh XOAY VÒNG). Cứ 10 frame thì hệ thống chạy YuNet/SFace trên từng khuôn mặt xuất hiện trên khung hình để so sánh với đặc trưng mẫu đã lưu của mục tiêu ban đầu. Nếu tìm thấy khuôn mặt có điểm tương đồng từ 0.363 trở lên thì hệ thống tự khoá lại và chuyển về TRACKING. Nhóm em chọn 0.363 vì đó là giá trị mặc định trên tài liệu của OpenCV (https://docs.opencv.org/4.13.0/d0/dd4/tutorial_dnn_face.html)
+
+---
+
++ Bộ lọc EMA linh động nhận input là 4 toạ độ thô của bounding box của khuôn mặt trùng khớp nhất. EMA khởi tạo với hệ số mượt alpha min là 0.15 và max là 0.7 theo tinh chỉnh của nhóm em. Độ trễ phản hồi (hằng số thời gian tương đương, https://en.wikipedia.org/wiki/Time_constant) là tau = (1 - alpha) / alpha = n frame. Hệ thống cần n frame liên tiếp để toạ độ đã làm mượt hội tụ được 63.2% giá trị mới. alpha thấp thì cần nhiều frame hơn alpha cao để phản ứng, tuy nhiên chuyển động sẽ mượt hơn và ngược lại nếu alpha cao thì độ trễ phản hồi gần như bằng 0 và hệ thống có thể bám ngay, nhưng phần cứng sẽ rung động nhiều hơn. Alpha thấp chủ yếu để smoothing dao động khi đứng yên, còn alpha cao giúp phần cứng phản hồi kịp thời với các dao động nhanh
+
+Trước khi lọc, EMA sẽ tiền xử lý dữ liệu bằng cách tính sai lệch thô từ tâm khuôn mặt đến tâm màn hình theo tỷ lệ phần trăm:  
+
+(Toạ độ X của khuôn mặt - Toạ độ X của tâm màn hình) / tổng chiều rộng màn hình = (((rx1 + rx2) / 2)) - (tổng chiều rộng màn hình / 2)) / tổng chiều rộng màn hình
+
+Tương tự với Y và chiều cao. Nhóm em chia cho tổng chiều rộng / chiều cao ở cuối công thức là để chuẩn hoá về phần trăm để có thể chạy được thuật toán trên mọi độ phân giải. Suy ra ta có dải sai lệch thô lệch tâm là từ -0.5 (ở mép trái hoặc mép dưới xa nhất) đến 0.5 (ở mếp phải hoặc mép trên xa nhất).
+Sau đó tính khoảng cách đường chéo bằng định lý Pytago để tìm khoảng cách tâm màn hình tới khuôn mặt = căn bậc 2 của (sai lệch x ^ 2 + sai lệch y ^ 2). Kết quả với độ phân giải 640 x 480 thường nằm trong khoảng từ 0 đến 0.5. Sau đó chuẩn hoá khoảng đó về từ 0 đến 1 để EMA có thể tính toán số alpha
+Sau đó tính số alpha biến thiên bằng nội suy phi tuyến tính, ánh xạ khoảng cách giữa màn hình thẳng với khuôn mặt với alpha. Nếu khoảng cách đó bằng 0, tương ứng với khuôn mặt ở giữa thì alpha = alpha min đã khai báo ở trên = 0.15. Nếu khoảng cách = 1, mặt sát mép màn hình thì alpha = alpha max = 0.7. Công thức nội suy phi tuyến tính:
+
+alpha = alpha min + (alpha max - alpha min) * (sai lệch đường chéo chuẩn hoá ^ 2)
+
+Nhóm em bình khoảng cách sai lệch trong nội suy phi tuyến tính để tối ưu hóa sự mượt mà của hệ thống. 
+Khi chưa bình thì dịch chuyển nhỏ của khuôn mặt quanh tâm màn hình (vd độ lệch = 0.1) cũng làm alpha tăng lên đáng kể, làm phần cứng phản ứng rất nhạy với các dao động nhỏ, gây ra hiện tượng rung lắc liên tục
+Khi bình thì độ lệch 0.1 thành 0.01, ghìm alpha luôn ở mức thấp khi mục tiêu chỉ dao động nhẹ quanh tâm, giữ phần cứng quay mượt
+Ngược lại khi mục tiêu vọt ra sát mép màn hình, đường cong bình phương sẽ làm alpha tăng tốc lên tối đa để phần cứng đuổi theo kịp thời
+Nhóm em có làm một hàm chốt chặn để đảm bảo dù khoảng cách có sai số đột biến, alpha không bao giờ quá min và max đã được định nghĩa từ đầu
+
+---
+
+Sau đó khởi tạo bộ nhớ lần đầu nếu đây là lần đầu khoá mục tiêu, thì gán toạ độ thô vào bộ nhớ dưới dạng mảng số thực để phục vụ tính EMA nhân đồng thời cả 4 toạ độ thay vì làm 4 công thức riêng cho từng toạ độ. Mảng này là giá trị mới cho lần đầu tính EMA dưới đây
+Cuối cùng thực hiện tính EMA: giá trị mới = alpha * giá trị thô hiện tại + (1 - alpha) * giá trị cũ đã nhớ. Sau đó giá trị mới (4 toạ độ sx1, sx2, sy1, sy2) trở thành giá trị cũ đã nhớ và lặp lại. Việc này tạo ra quán tính bởi các toạ độ trong quá khứ đã ghi nhớ, làm phần cứng di chuyển mượt. 
+
+---
+
++ Controler P nhận input là 4 toạ độ đã lọc mịn qua EMA ở trên, rồi tính khoảng cách lệch từ tâm bounding box đến tâm của màn hình, với độ phân giải 640 x 480 thì tâm màn hình là (320, 240). Công thức:
+
+sai lệch x = (tâm mục tiêu x - toạ độ x tâm màn hình) / tổng chiều rộng màn hình = ((sx1 + sx2) / 2) - (tổng chiều rộng màn hình / 2)) / tổng chiều rộng màn hình
+
+Tương tự với Y và chiều cao. Nhóm em chia cho tổng chiều rộng / chiều cao ở cuối công thức là để chuẩn hoá về phần trăm để có thể chạy được thuật toán trên mọi độ phân giải. Suy ra ta có dải sai lệch lệch tâm là từ -0.5 (ở mép trái hoặc mép dưới xa nhất) đến 0.5 (ở mếp phải hoặc mép trên xa nhất).
+
+Sử dụng diện tích khuôn mặt để tính khoảng cách sai lệch tiến / lùi (Nhóm em đang cân nhắc chuyển sang sử dụng laser / optical flow để tính khoảng cách tiến lùi). Đầu tiên tính chiều rộng khuôn mặt = toạ độ mép phải - toạ độ mép trái (sx2 - sx1) và chiều cao khuôn mặt = toạ độ mép dưới - toạ độ mép trên (sy2 - sy1).
+Sau đó tính tỷ lệ thực tế diện tích khuôn mặt so với diện tích màn hình = (diện tích khuôn mặt / diện tích màn hình). 
+Sau đó tính sai lệch khoảng cách tiến lùi (z) là tỷ lệ diện tích mục tiêu (có thể chỉnh trong config) trừ cho tỷ lệ diện tích thực tế. Nếu tính ra số dương thì diện tích thực tế nhỏ hơn diện tích mục tiêu, cần tiến lại gần hơn, và ngược lại với số âm. Nhóm em để tỷ lệ diện tích mục tiêu là 0.045 (4.5% diện tích màn hình).
+
+---
+
+* Lý do nhóm em chọn 0.045 là qua tính toán. Một người trưởng thành thường có chiều rộng mặt là 14-15 cm và chiều cao (dài) là 22-23 cm. Nhóm em sử dụng camera có thấu kính có góc nhìn chéo DFOV là 63 độ (https://www.waveshare.com/ov5640-camera-board-a.htm), tiêu cự f 2.8mm và kích thước pixel pxs 1.4um. Dùng công thức suy FOV ngang (HFOV) và dọc (VFOV) từ DFOV tại aspect ratio của 640 x 480 là 4/3:
+
+DFOV = 2 * arctan (kích thước đường chéo / 2f) <=> 63 = 2 * arctan (kích thước đường chéo / 2 * 2.8) <=> 31.5 = arctan (kích thước đường chéo / 5.6). Lấy tan 2 vế -> tan(31.5) = kích thước đường chéo / 5.6 -> kích thước đường chéo = 5.6 * 0.6128 = 3.432mm
+
+Sau đó tính chiều rộng và chiều cao của cảm biến camera sử dụng công thức W = 0.8 * kích thước đường chéo và H = 0.6 * kích thước đường chéo. 0.8 và 0.6 vì theo định lý Pytago thì với tỷ lệ 4/3 thì đường chéo là tỷ lệ 5 (vì căn (4^2 + 3^2) là 5). 4 là 0.8 của 5 (rộng) và 3 là 0.6 của 5 (cao). Tính W ra được 2.7456mm và H là 2.0592mm.
+
+Sau đó tính HFOV và VFOV bằng công thức y chang DFOV nhưng thay đường chéo bằng chiều rộng và chiều cao. Kết quả HFOV = 2 * arctan (2.7456 / (2 * 2.8)) = 2 * arctan(0.4903) = 52.24 độ và VFOV = 40.38 độ 
+
+Sau đó tính chiều rộng và chiều cao vùng nhìn thấy ở khoảng cách z: W_view = 2 * z * tan (HFOV/2) = 0.9806z (cm) và H_view = 2 * z * tan (VFOV/2) = 0.7354z (cm)
+
+Giả sử với mặt rộng 14.5 và cao 22.5 thì số pixel chiều rộng của mặt là W_pix = 640 * (14.5 / W_view) = 9463.6 / z (pixel) và H_pix = 480 * (22.5 / H_view) = 14685.9 / z (pixel)
+
+Lấy W_pix và H_pix nhân lại với nhau ra 138981.472 / z^2 (pixel) là diện tích khuôn mặt được chuẩn hoá sang pixel. Cuối cùng lấy tỷ lệ diện tích khuôn mặt so với diện tích màn hình = (138981.472 / z^2) / 307200 = 45.241 / z^2 (pixel).
+
+Nhóm em đặt 3 trường hợp (z = 0.5m, 1m, 1.5m với trung bình là 1m, thay z vào các công thức ở trên). Tại 0.5m thì tỷ lệ diện tích là 18.09%. Tại 1m thì là 4.52%. Tại 1.5m thì là 2.01%. Vì 1m là khoảng cách chuẩn nên nhóm em lấy tỷ lệ 4.5% làm tỷ lệ diện tích mục tiêu.
+
+---
+
+Nhóm em đang sử dụng deadzone đặt giữa khung hình với chiều dài / rộng của nó là 5% hay 0.05 kích thước khung hình. Xung RC Nhóm em chọn dải 1000 - 2000 us vì đó là chuẩn để điều khiển hầu hết các thiết bị RC. 1000 và 2000 là tốc độ tối đa của phần cứng, còn 1500 là ở giữa (đứng yên). Trong project có dùng 3 giá trị xung RC là ngang - x, dọc - y, và tiến/lùi - z
+
+Trước khi tính xung RC thì controler sẽ xét sai lệch giữa khuôn mặt (sai lệch x / sai lệch y) và deadzone. Nếu giá trị tuyệt đối của sai lệch khuôn mặt - tâm nhỏ hơn sai lệch deadzone - tâm thì không tính xung, giữ nguyên giá trị đứng yên 1500. Nếu lớn hơn thì tính xung:
+
+xung = 1500 + sai lệch khuôn mặt tâm * hệ số khuếch đại
+
+Hệ số khuếch đại có thể chỉnh trong file config. Hệ số càng lớn thì lực đẩy càng lớn.
+
+Ví dụ với sai lệch = 0.5 và hskd = 500 và 600 thì ở 500 xung sẽ là 1750 còn ở 600 xung sẽ là 1800, 1800 sẽ đẩy mạnh hơn về chiều 2000 vì độ lệch xung lớn hơn.
+Với số âm (sai lệch = -0.5) thì ở 500 xung sẽ là 1250 còn ở 600 xung sẽ là 1200, 1200 sẽ đẩy mạnh hơn về chiều 1000 vì độ lệch xung lớn hơn.
+
+Nhóm em để hskd x và y là 800, còn z là 1000 đến 5000 tuỳ trường hợp. x và y là 800 vì trong công thức ở trên, nếu ở sai số tối đa ở 2 biên (-0.5 hoặc 0.5) thì cho ra dải là 1100 đến 1900 vẫn nằm trong dải xung RC. Nhóm em có để biên dư 100 để tránh phần cứng bị kẹt động cơ / quá tải khi xoay tới giới hạn dải và để phần cứng có khoảng cho quán tính của nó nhưng vẫn nằm trong dải, ngoài ra nhóm em cũng có code clamp lại giá trị 2 biên tối đa về khoảng 1000 - 2000 nếu như để gain thế nào đó mà công thức tính ra số nhỏ hơn 1000 hoặc lớn hơn 2000. Với hskd z nhóm em đặt khoảng từ 1000 đến 5000 tuỳ trường hợp do thực tế nhóm em quan sát được là sai số lệch tâm z nó nằm trong dải nhỏ hơn dải sai lệch của x / y với tỷ lệ diện tích mục tiêu là 0.045. Ở công thức tính sai lệch z ở trên thì khi đứng xa (1.5m) thì sai lệch là 0.045 - 0.0201 = 0.0249, còn ở gần (0.5m) là 0.045 - 0.1809 = -0.1359. Với khoảng rất nhỏ là -0.1359 đến 0.0249, thì dải xung RC tiến/lùi cũng sẽ rất nhỏ (1364.1 đến 1,519.92 với hskd z = 800) nên phải tăng hệ số lên cho phần cứng nó nhạy. Tuy nhiên nếu để cao giả sử 4500 thì range dải xung RC tiến lùi là từ 1000 (thực tế là 888.45 nhưng nhóm em có code để clamp lại về 1000) đến 1612.05, nghĩa là xung tiến chỉ ra được tối đa là 1612.05. Có thể thử để cao hơn NHƯNG phần cứng sẽ bị giật lắc tiến lùi liên tục nếu thay đổi khoảng cách đột ngột. Đó là các lý do tụi em đang cân nhắc chuyển sang optical flow / laser cho tiến / lùi
+
+Output của controler P là lệnh di chuyển có dạng là MOVE (xung RC ngang) (xung RC dọc) (xung RC tiến / lùi), ví dụ MOVE 1234 1234 1234. Lệnh này được controler gửi thẳng mỗi 40ms tương đương 25Hz tới cổng 8888 của ESP32 bằng giao thức UDP. Nhóm chọn 40ms / 25Hz vì nó bằng 1 nửa xung của phần cứng mô phỏng (servo SG90 - 50Hz) nên mỗi lệnh được gửi qua sẽ được xử lý và áp dụng lên servo trong 1 chu kỳ của nó. Nếu em để 50Hz thì có khả năng servo sẽ nhận 2 lệnh trong cùng 1 chu kỳ, lệnh đầu bị ghi đè mà chưa kịp tác dụng lên servo. Cổng 8888 nhóm em chọn vì nằm ngoài dải cổng hệ thống (0 - 1023) nên không cần cấp quyền admin để chạy app, hay được dùng cho development và vì số này dễ nhớ
+
+---
+
+***** KHỐI ESP32-S3
++ Do có 3 tác vụ (stream HTTP, nhận lệnh UDP và cập nhật servo) yêu cầu phải chạy đồng thời nên nhóm em sử dụng FreeRTOS chia task với 3 task là CameraStreamTask (priority trung bình), UdpControlTask (priority thấp), ServoUpdateTask (priority cao). Việc chia task làm cho các tác vụ chạy độc lập với nhau và tránh nghẽn luồng. Ví dụ: nếu dùng vòng lặp tuần tự loop() thì khi cam đang chụp gửi ảnh về PC thì packet UDP phải chờ gửi ảnh xong thì mới được đọc, servo cũng phải chờ chụp gửi ảnh và đọc packet xong mới cập nhật, gây ra delay không cần thiết
+
++ Task UDP có priority thấp nhất vì giao thức UDP có bộ đệm phần cứng trên card mạng và packet khi đến được lưu vào bộ đệm này. Task này lấy packet từ bộ đệm ra để xử lý. Dù có chậm vài ms nhưng nhờ có bộ đệm mà packet vẫn nguyên vẹn và lấy được. Task quét bộ đệm mỗi 10ms (máy tính gửi 1 packet mỗi 40ms), đủ thời gian xử lý từng packet trước khi packet tiếp theo về bộ đệm -> không cần yêu cầu khắt khe về thời gian
++ Task Camera có priority trung bình cao hơn UDP vì nó là nguồn cung cấp input vào hệ thống, nếu nó bị trễ hơn UDP thì toàn bộ chuỗi xử lý bên PC sẽ bị trễ theo -> mất khả năng bám đuổi hoặc chuyển gói lệnh trễ với thực tại (đáng lẽ gói này chuyển tại thời gian này mà mấy ms sau mới chuyển kiểu vậy ạ)
++ Task Servo có priority cao nhất vì nếu PWM bị gián đoạn hoặc trễ, servo sẽ bị giật hoặc mất lực giữ -> nếu trên drone có thể gây mất kiểm soát
+
++ Task Camera Stream khởi tạo camera và mở máy chủ HTTP trên cổng 80 (cổng 80 nhóm em chọn vì đó là cổng mặc định của giao thức HTTP) để liên tục chụp và gửi ảnh JPEG về máy tính. 
+Khi khởi động máy chủ, task mở ổ cổng 80, sau đó đăng ký hàm xử lý stream_handler cho đường dẫn /stream của link HTTP. Khi máy tính kết nối vào địa chỉ http://(ip của esp32)/stream thì card mạng của ESP nhận được tín hiệu yêu cầu kết nối từ máy tính -> card mạng phát tín hiệu ngắt báo cho CPU biết -> ESP32 tiếp nhận kết nối và gọi hàm stream_handler -> stream_handler có vòng lặp riêng của nó (chụp ảnh -> gửi luồng dữ liệu -> lặp lại). Hàm stream_handler có sẵn từ example CameraWebServer của ESP32 trên arduino IDE. Sau khi làm xong nhiệm vụ của mình thì task ngủ đông mỗi 1s, nhường CPU cho 2 task còn lại. Cứ 1s task dậy rồi ngủ ngay, nhóm em phải làm vậy vì yêu cầu của FreeRTOS là task không được phép chạy xong không lặp lại hoặc vòng lặp rỗng lặp đi lặp lại, vd nếu vòng lặp của task là while (true) {} rỗng mà không có delay thì lúc nào cũng sẽ giành CPU, không cho task UDP và task idle của ESP32 chạy (https://www.freertos.org/Documentation/02-Kernel/02-Kernel-features/01-Tasks-and-co-routines/04-Task-scheduling) -> bộ đếm thời gian giám sát phần cứng của ESP sẽ kết luận là hệ thống bị treo (do task idle không chạy được) -> lỗi sập nguồn. Nếu không có vòng lặp while (true) {} thì khi task chạy xong là sẽ crash cả hệ thống 
++ Task UDP Server liên tục nghe packet UDP trên cổng 8888. Khi lần đầu bật UDP lên trong app python, task nạp góc xoay mặc định servo là 90 độ. Khi nhận được lệnh TRACKING OFF, thực hiện tắt servo. Khi nhận được lệnh MOVE từ bộ đệm, task lấy các con số từ lệnh đó và chuyển thành lượng dịch góc tỉ lệ bằng công thức sau
+
+Tốc độ ngang = (lệch xung khỏi mức giữa ngang) * hệ số chuyển đổi tốc độ = (xung rc ngang - 1500) * hệ số chuyển đổi tốc độ
+Tốc độ dọc = (lệch xung khỏi mức giữa dọc) * hệ số chuyển đổi tốc độ = (xung rc dọc - 1500) * hệ số chuyển đổi tốc độ
+(không tích hợp tốc độ tiến lùi vì nhóm em không có phần cứng cho nó)
+
+Hệ số chuyển đổi tốc độ ảnh hưởng đến tốc độ quay servo. Nhóm em sử dụng 0.005, khi nhân nó với độ lệch xung RC cực đại +- 500 thì tốc độ tối đa là +- 2.5 độ cho mỗi chu kỳ (chu kỳ task cập nhật servo 20ms). Quy ra tốc độ liên tục là 2.5 độ / 20ms = 125 độ/s. Giả sử với hành trình ngang từ 10 đến 170 độ thì servo quét hết hành trình trong 160 / 125 = 1.28s, nhóm em nghĩ là đủ nhanh để bám khuôn mặt di chuyển ngang qua toàn bộ tầm nhìn. Có thể cân nhắc tăng lên nếu mọi người còn thấy chậm ạ, nhưng không nên tăng quá nhiều vì sẽ gây vọt lố khi servo dừng do quay quá nhanh rồi hãm phanh gấp, ngược lại nếu để thấp quá thì servo không bám kịp
+
+Mỗi khi nhận được packet điều khiển, chạy tính góc mới (gọi là góc nội bộ - internal) sẽ bằng góc cũ cộng với tốc độ tính được từ độ lệch xung: internal = constrain(internal + Tốc độ ngang/dọc, 10.0f, 170.0f). Góc này được cộng dồn hoặc trừ bớt với mỗi packet nhận được. Có hàm constrain để giới hạn lại góc ngang và dọc (góc hiện tại + góc từ tốc độ cộng dồn hoặc bớt đi) chỉ nằm trong khoảng 10 đến 170 độ, chừa 10 độ cho quán tính. Output là góc ngang / dọc mới được gửi cho task cập nhật servo thực hiện bước kế tiếp
+
++ Task cập nhật servo nhận góc ngang / dọc mới từ task UDP rồi sau đó cập nhật góc cho servo bằng lệnh của thư viện ESP32Servo. Task cũng có chức năng ngắt điện servo nếu UDP đang tắt hoặc quá 2 giây không nhận bất kỳ packet UDP nào, có lưu góc servo khi ngắt để khi bật lại thì vẫn giữ góc đó tránh về mặc định 90 độ. Ở trên nhóm em có nói là chu kỳ task cập nhật servo là 20ms vì nó tương ứng với 50Hz là tần số PWM mặc định của servo SG90. Nếu chọn tần số thấp hơn thì servo phản ứng chậm chạp, nếu tần số cao hơn thì servo sẽ hoạt động quá mức cho phép, có thể nóng lên và cháy mạch nếu tần số quá cao
+
+---
+
+CÁC ĐƠN VỊ ĐO LƯỜNG
+
+- Kích thước khung hình (pixel): 640 x 480
+- Toạ độ bounding box (pixel): gồm toạ độ góc trên trái x1, y1 và góc dưới phải x2, y2. Toạ độ x có dải từ 0-640, y có dải từ 0-480
+- Sai lệch lệch tâm: là từ -0.5 đến 0.5 do đây là kết quả phép tính tìm sai lệch x và y được chuẩn hoá khi khuôn mặt ở mép trái hoặc mép dưới xa nhất và khi ở mép phải hoặc mép trên xa nhát. 0.0 là khớp tâm hoàn toàn
+- Tỷ lệ diện tích bounding box khuôn mặt so với toàn khung hình (phần trăm): dùng để tính sai lệch tiến / lùi (z) phục vụ tính xung RC
+- Sai lệch khoảng cách tiến lùi: từ -0.1359 đến 0.0249, đây là kết quả tính sai lệch khoảng cách z bằng công thức tỷ lệ diện tích mục tiêu - tỷ lệ diện tích bounding box ở khoảng cách 0.5m (-0.1359) và 1.5m (0.0249). Ở khoảng cách 1m thì sai lệch là tầm 0.045
+- Điểm tương đồng SFace: là kết quả của phép tính tìm độ tương đồng Cosin so sánh chiều vector đặc trưng của 2 khuôn mặt. Dải là từ 0 đến 1, càng lệch về 1 thì chiều 2 vector càng tiến tới trùng nhau hơn và 2 khuôn mặt càng tương đồng hơn. Ngược lại, 0 là vuông góc, tức là không liên quan gì đến nhau
+- Xung RC (microsecond): dải từ 1000 đến 2000, là chuẩn cho hầu hết tất cả động cơ RC. 1500 là mức đứng yên, còn 1000 và 2000 là tốc độ tối đa 2 chiều
+- Góc quay servo (độ): mặc định từ 0 đến 180 độ nhưng nhóm em clamp xuống còn 10 đến 170 để chừa 10 độ cho quán tính servo mà không gây kẹt động cơ hoặc quá tải
+- Tần số cập nhật servo (Hz): 50Hz, đây là mặc định của servo SG90
+- Tần số truyền lệnh UDP (Hz): 25Hz, tương đương gửi 1 packet cho ESP32 mỗi 40ms. 25Hz bằng 1 nửa chu kỳ servo đảm bảo servo thực thi đúng 1 lệnh trong mỗi chu kỳ của nó
+- Thời gian tự ngắt servo (dự kiến bỏ): 2 giây
+
+ĐƠN VỊ ĐO LƯỜNG PHỤC VỤ THỬ NGHIỆM ĐÁNH GIÁ
+- Thời gian suy luận AI (ms): là thời gian YOLOv11n-face xử lý 1 khung hình, nằm trong khoảng 50 đến 70ms
+- Chu kỳ vòng lặp chính GUI (ms): là thời gian thực thi một lần vòng lặp update_gui của PyQt6, nằm trong khoảng 0 -> 10ms
+
+---
+
+CÁC BIẾN
+
+- frame (ndarray): Ma trận ảnh OpenCV từ camera. Frame không phải là ảnh mà là một ma trận gồm x hàng và y cột, mỗi điểm trong nó chứa thông tin màu sắc của 1 pixel
+- detections (list[list]): Danh sách tọa độ [x1, y1, x2, y2] các khuôn mặt YOLO phát hiện
+- locked_bbox (list): Toạ độ thô của bounding box của khuôn mặt đang theo dõi (rx1, ry1, rx2, ry2)
+- smoothed_bbox (list): Toạ độ bounding box sau khi qua bộ lọc EMA (sx1, sy1, sx2, sy2)
+- cached_embedding (ndarray): Vector đặc trưng nhận diện trong không gian 512 chiều, lưu khi người dùng khóa mục tiêu
+- state (str): trạng thái (IDLE, TRACKING, LOST)
+- err_x, err_y, err_z (float): Sai lệch lệch tâm theo trục X và trục Y chuẩn hóa, dải [-0.5, 0.5]. err_z là sai lệch khoảng cách tiến / lùi
+- area_ratio (float): Tỷ lệ diện tích bounding box khuôn mặt / diện tích khung hình, dải [0.0, 1.0]
+- pan_rc, tilt_rc, thrust_rc (float): Xung RC điều khiển trục X, Y và Z, dải từ 1000 đến 2000
+- current_alpha (float): Hệ số EMA thực tế tại khung hình hiện tại
+- current_sim (float): Điểm tương đồng cosine SFace của khuôn mặt đang bám, cập nhật mỗi 10 frame
+- candidates_sim (dict): Điểm tương đồng của từng khuôn mặt ứng viên trong trạng thái LOST
+- tracking_enabled (bool): Cờ bật/tắt truyền lệnh UDP sang ESP32
+- auto_lock_enabled (bool): Cờ bật/tắt chế độ auto lock khuôn mặt gần tâm nhất
+- deadzone_x, deadzone_y (float): Ngưỡng deadzone trục X và Y, mặc định 0.05 (hình chữ nhật có diện tích = 5% diện tích khung hình, đặt giữa khung hình)
+- p_gain_x, p_gain_y, p_gain_z (float): Hệ số khuếch đại P trục X, Y và Z
+- target_area_ref (float): Diện tích mục tiêu mong muốn, mặc định 0.045 (4.5% diện tích khung hình)
+- sface_thres (float): Ngưỡng tối thiểu để xác nhận 2 khuôn mặt là cùng 1 người, nhóm em để 0.363
+
+BIẾN PHỤC VỤ THỬ NGHIỆM ĐÁNH GIÁ
+- inf_ms (float): Thời gian suy luận YOLOv11 của khung hình hiện tại 
+- loop_duration (float): Thời gian thực thi một vòng lặp update_gui của PyQt6
+
+BIẾN BÊN ESP32-S3
+- pan_rc, tilt_rc (int): Giá trị xung RC thô nhận được từ gói tin UDP
+- panServo, tiltServo (Servo): Đối tượng điều khiển servo thuộc thư viện ESP32Servo
+- g_servo_state.pan_angle, g_servo_state.tilt_angle (float): Góc quay hiện tại trục ngang và dọc
+- internal_pan, internal_tilt (float): Góc nội bộ, cộng dồn / trừ bớt từ xung RC nhận được và lưu giữ góc xoay mục tiêu hiện tại của cụm camera
+- last_packet_time (uint32): Mốc thời gian millis() của gói UDP cuối cùng nhận được
+
+---
+
+THÔNG SỐ CẤU HÌNH HỆ THỐNG (edit được trong config)
+- tracking.deadzone_x, tracking.deadzone_y (0.05): Vùng chết trục X và Y, bên dưới ngưỡng này bộ điều khiển không ra lệnh
+- tracking.p_gain_x, tracking.p_gain_y, tracking.p_gain_z: Hệ số khuếch đại P trục ngang, dọc, tiến/lùi
+- tracking.target_area (0.045): Tỷ lệ diện tích khuôn mặt mục tiêu so với khung hình
+- tracking.ema_alpha_min (0.15): Hệ số lọc mịn EMA nhỏ nhất (khi đứng yên)
+- tracking.ema_alpha_max (0.7): Hệ số lọc mịn EMA lớn nhất (khi di chuyển nhanh)
+- recognition.sface_threshold (0.363): Điểm tương đồng tối thiểu để tự động khóa lại
+- recognition.conf_threshold (0.5): Độ tin cậy tối thiểu để YOLO chấp nhận một khuôn mặt. Số này là nhóm em tinh chỉnh và có thể thay đổi tuỳ theo mục đích / tình huống
+- recognition.recognition_interval_frames (3): Cứ n frame là chạy một lần quét nhận diện khuôn mặt YuNet/SFace
+- network.udp_port (8888): Cổng UDP trên ESP32-S3 nghe lệnh

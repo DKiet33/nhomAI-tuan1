@@ -1,0 +1,28 @@
+# Exclude PDF documents
+*.pdf
+
+# Exclude video files
+*.mp4
+*.avi
+*.mkv
+*.mov
+
+# Exclude drawio folder
+drawio/
+
+# Exclude telemetry log CSV files, keeping Python source files like plot_telemetry.py
+*telemetry*.csv
+*telemetry*.log
+*telemetry*.txt
+
+# Exclude evaluation images/plots
+*.png
+*.jpg
+*.jpeg
+
+# Exclude Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/

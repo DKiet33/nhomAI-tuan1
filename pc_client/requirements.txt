@@ -1,0 +1,6 @@
+customtkinter
+opencv-python
+numpy
+pillow
+ultralytics
+huggingface_hub
